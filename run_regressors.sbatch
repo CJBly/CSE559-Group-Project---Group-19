@@ -26,26 +26,32 @@ SEED="${SEED:-2026}"
 cd "$SLURM_SUBMIT_DIR"
 
 # --- Python environment ------------------------------------------------------
-# If your venv was built from a Sol module (e.g. `module load python/3.11`),
-# load the same module here so the venv's Python can find its libraries.
-# MODULES="python/3.11"
-MODULES="${MODULES:-}"
-if [[ -n "$MODULES" ]]; then
-    module purge
-    module load $MODULES
-fi
-
-# Use $VENV if given; otherwise look for a venv in the repository root.
+# Default: the mamba/conda environment at /scratch/bjhaj/envs/559_project
+# (override with CONDA_ENV=name-or-path). If VENV=/path/to/venv is given, or a
+# venv folder exists in the repo, use that instead.
+CONDA_ENV="${CONDA_ENV:-/scratch/bjhaj/envs/559_project}"
 if [[ -z "${VENV:-}" ]]; then
-    for candidate in 559_proj .venv venv env; do
+    for candidate in .venv venv env; do
         if [[ -f "$candidate/bin/activate" ]]; then VENV="$candidate"; break; fi
     done
 fi
-if [[ -z "${VENV:-}" || ! -f "$VENV/bin/activate" ]]; then
-    echo "ERROR: virtual environment not found; set VENV=/path/to/venv" >&2
-    exit 1
+
+if [[ -n "${VENV:-}" ]]; then
+    if [[ ! -f "$VENV/bin/activate" ]]; then
+        echo "ERROR: no venv at $VENV" >&2
+        exit 1
+    fi
+    source "$VENV/bin/activate"
+else
+    module load mamba/latest
+    # conda's activate scripts reference unset variables, so relax `set -u` briefly
+    set +u
+    source activate "$CONDA_ENV" || {
+        echo "ERROR: could not activate conda env '$CONDA_ENV'; check 'conda env list'" >&2
+        exit 1
+    }
+    set -u
 fi
-source "$VENV/bin/activate"
 
 # --- Threads -----------------------------------------------------------------
 # Match numpy/BLAS threads to the cores Slurm allocated, to avoid oversubscription.
