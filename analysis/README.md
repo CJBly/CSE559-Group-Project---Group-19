@@ -9,10 +9,13 @@ python -m pip install -r requirements.txt
 python analysis/prepare_data.py
 python analysis/dummy_regressor.py
 python analysis/linear_regressor.py
-curl -L "https://storage.googleapis.com/public-download-files/hgnc/json/json/hgnc_complete_set.json" -o hgnc_complete_set.json
 python analysis/analyze_rankings.py --permutations 1000
 python analysis/make_results.py
+python analysis/make_prediction_charts.py analysis/results analysis/results/charts
 ```
+
+On ASU Sol, run the regressors and the ranking analysis with the Slurm
+scripts instead; see "Running on ASU Sol" in the [root README](../README.md).
 
 `prepare_data.py` creates the shared prepared dataset. After preprocessing,
 the dummy and linear regressor scripts can be run independently; each writes
@@ -48,7 +51,6 @@ Files are written to the ignored `analysis/results/` directory:
   folds used by the dummy and linear scripts, respectively.
 * `fold_hyperparameters.csv`: Ridge alpha selected using only each outer
   training fold (five-fold inner CV).
-* `fold_metrics.csv`: the same metrics separately for each held-out fold.
 * `rankings_top50.csv`: top 50 genes by training-only direct contrast and
   Ridge coefficient, per outer fold. Direct contrast uses sensitive-minus-
   resistant mean expression for 5%, 10%, ..., 50% tails; positive and negative
@@ -64,9 +66,22 @@ Files are written to the ignored `analysis/results/` directory:
 * `prediction_table.csv`: one row for every selected drug with dummy, linear
   (Ridge), and deep-model RMSE/R²/Spearman columns. Deep-model values remain
   blank until that model is implemented.
-* `target_recovery.png`: exact-target recovery at k=10/25/50 for direct
-  measurement and Ridge, with the permutation chance level shown for each.
-* `method_agreement.png`: mean pairwise ranking Jaccard overlap at k=10/25/50.
+* `target_recovery.png`: two panels, exact target and related gene, showing
+  the mean hit rate at k=10/25/50 for direct measurement and Ridge against the
+  permutation chance level for each. Each method is shown in its expected
+  direction, where the target is more highly expressed in sensitive cells:
+  the positive end for direct measurement (sensitive-minus-resistant
+  expression) and the negative end for Ridge (coefficients predict LN_IC50,
+  where lower means more sensitive).
+* `recovery_summary.csv`: the numbers behind `target_recovery.png`: hit rate,
+  chance hit rate, median best target rank, number of drugs, and share of
+  results with permutation p < 0.05, per method, target type and k.
+* `method_agreement.png`: mean pairwise Jaccard overlap at k=10/25/50 and mean
+  Spearman correlation over all genes, between every ranking setup.
+
+`make_prediction_charts.py` writes four PNGs to the output folder you give it:
+Ridge R² per drug against the dummy baseline, Ridge vs dummy RMSE, R² vs
+Spearman, and R² vs number of cell lines.
 
 Run `make_results.py` after both regressors and `analyze_rankings.py`. It checks
 that prediction, recovery, and agreement results cover every drug in
@@ -99,8 +114,8 @@ of response data. When a target belongs to multiple HGNC groups, related genes
 are the union of those groups; group IDs/names and the source-file SHA-256 are
 included in the recovery output. HGNC groups are broader than only gene
 families, so inspect the reported group labels and related-set sizes when
-interpreting recovery. Download the file before running the ranking script,
-or pass its location with `--hgnc-file PATH`.
+interpreting recovery. `hgnc_complete_set.json` is included in the repository
+through Git LFS; pass a different copy with `--hgnc-file PATH`.
 
 The prediction score “direct measurement” is not a prediction model: it is
 the training-only response-tail expression ranking. The predictive comparison

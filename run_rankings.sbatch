@@ -38,7 +38,8 @@ LIMIT="${LIMIT:-0}"
 cd "$SLURM_SUBMIT_DIR"
 
 # --- Python environment (same as run_regressors.sbatch) ----------------------
-CONDA_ENV="${CONDA_ENV:-/scratch/bjhaj/envs/559_project}"
+# Default: /scratch/$USER/envs/559_project (override with CONDA_ENV=name-or-path)
+CONDA_ENV="${CONDA_ENV:-/scratch/$USER/envs/559_project}"
 if [[ -z "${VENV:-}" ]]; then
     for candidate in .venv venv env; do
         if [[ -f "$candidate/bin/activate" ]]; then VENV="$candidate"; break; fi

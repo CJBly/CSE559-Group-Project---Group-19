@@ -26,10 +26,10 @@ SEED="${SEED:-2026}"
 cd "$SLURM_SUBMIT_DIR"
 
 # --- Python environment ------------------------------------------------------
-# Default: the mamba/conda environment at /scratch/bjhaj/envs/559_project
+# Default: the mamba/conda environment at /scratch/$USER/envs/559_project
 # (override with CONDA_ENV=name-or-path). If VENV=/path/to/venv is given, or a
 # venv folder exists in the repo, use that instead.
-CONDA_ENV="${CONDA_ENV:-/scratch/bjhaj/envs/559_project}"
+CONDA_ENV="${CONDA_ENV:-/scratch/$USER/envs/559_project}"
 if [[ -z "${VENV:-}" ]]; then
     for candidate in .venv venv env; do
         if [[ -f "$candidate/bin/activate" ]]; then VENV="$candidate"; break; fi
