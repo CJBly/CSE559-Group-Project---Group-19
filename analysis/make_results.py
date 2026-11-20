@@ -1,0 +1,247 @@
+"""
+make_results.py
+
+Turns the CSVs from the earlier scripts into the final table and figures.
+
+Reads  (from results/):
+    drug_candidates.csv            the selected drugs          (prepare_data.py)
+    dummy_metrics.csv              mean-baseline metrics       (dummy_regressor.py)
+    linear_metrics.csv             Ridge metrics               (linear_regressor.py)
+    target_recovery.csv            gene-ranking hits           (analyze_rankings.py)
+    method_agreement.csv           ranking overlaps            (analyze_rankings.py)
+
+Writes (to results/):
+    prediction_table.csv   one row per selected drug: dummy / linear / deep metrics
+                           (deep-model columns are empty placeholders for now)
+    target_recovery.png    fraction of drugs whose exact target is in the top k genes,
+                           for Direct and Ridge, against the chance level
+    method_agreement.png   heatmaps (one per k) of mean Jaccard overlap between
+                           every pair of ranking setups
+
+Every step checks that ALL selected drugs are covered, so a pilot run
+(--max-drugs / --drug-id) can't silently produce a partial figure.
+
+Usage:  python make_results.py
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")  # draw to files, no window
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from common import RESULTS, TOP_KS
+
+METRIC_FIELDS = ("n", "rmse", "r2", "spearman")
+# The scripts name their methods differently; map them to two short names.
+METHOD_NAMES = {"dummymean": "dummy", "dummy": "dummy", "ridge": "linear", "linear": "linear"}
+
+
+def read_required(path, **kwargs):
+    if not path.exists():
+        raise FileNotFoundError(f"{path} not found; run the earlier scripts first.")
+    return pd.read_csv(path, **kwargs)
+
+
+def load_selected_drugs(results_dir):
+    """The drugs every output must cover (one row each)."""
+    return read_required(results_dir / "drug_candidates.csv", dtype={"DRUG_ID": str})
+
+
+def require_all_drugs(found_ids, selected_ids, what, hint=""):
+    """Stop with a clear message if any selected drug is missing from `found_ids`."""
+    missing = set(selected_ids) - set(found_ids)
+    if missing:
+        raise ValueError(f"{what} missing selected drug IDs: " + ", ".join(sorted(missing)) + hint)
+
+
+RERUN_HINT = ". Rerun analyze_rankings.py without --max-drugs or --drug-id."
+
+
+# ----------------------------------------------------------------------------
+# 1. Prediction table
+# ----------------------------------------------------------------------------
+def load_prediction_metrics(results_dir):
+    """Dummy + linear aggregate metrics in one table, with a clean 'prediction_method'."""
+    dummy_path = results_dir / "dummy_metrics.csv"
+    linear_path = results_dir / "linear_metrics.csv"
+    if dummy_path.exists() and linear_path.exists():
+        metrics = pd.concat([pd.read_csv(dummy_path), pd.read_csv(linear_path)], ignore_index=True)
+    else:  # older runs wrote a single combined file
+        metrics = read_required(results_dir / "metrics.csv")
+
+    metrics["drug_id"] = metrics["drug_id"].astype(str)
+    metrics["prediction_method"] = metrics["method"].astype(str).str.casefold().map(METHOD_NAMES)
+    return metrics.loc[metrics["prediction_method"].notna()].copy()
+
+
+def make_prediction_table(results_dir):
+    candidates = load_selected_drugs(results_dir)
+    metrics = load_prediction_metrics(results_dir)
+
+    if metrics.duplicated(["drug_id", "prediction_method"]).any():
+        raise ValueError("Prediction metrics must have one aggregate row per drug and method.")
+    selected_ids = set(candidates["DRUG_ID"])
+    require_all_drugs(metrics["drug_id"], selected_ids, "Prediction metrics are")
+    for method in ("dummy", "linear"):
+        has_method = metrics.loc[metrics["prediction_method"] == method, "drug_id"]
+        require_all_drugs(has_method, selected_ids, f"{method} metrics are")
+
+    # Start with the drug info, then attach each method's metrics as extra columns
+    table = candidates.rename(columns={
+        "DRUG_ID": "drug_id", "DRUG_NAME": "drug_name", "PUTATIVE_TARGET": "putative_target",
+    })[["drug_id", "drug_name", "putative_target", "matched_cell_lines", "mapped_targets"]].copy()
+    for method in ("dummy", "linear"):
+        this_method = metrics.loc[metrics["prediction_method"] == method]
+        fields = this_method.set_index("drug_id")[list(METRIC_FIELDS)]
+        fields = fields.rename(columns={f: f"{method}_{f}" for f in METRIC_FIELDS})
+        table = table.merge(fields, how="left", left_on="drug_id", right_index=True)
+
+    # Placeholder so the table already has a stable shape when a deep model is added
+    for field in METRIC_FIELDS:
+        table[f"deep_{field}"] = np.nan
+
+    output_path = results_dir / "prediction_table.csv"
+    table.to_csv(output_path, index=False)
+    return output_path, len(table)
+
+
+# ----------------------------------------------------------------------------
+# 2. Target-recovery figure
+# ----------------------------------------------------------------------------
+def make_target_recovery_figure(results_dir):
+    recovery = read_required(results_dir / "target_recovery.csv", dtype={"drug_id": str})
+    # Only the across-fold summary rows, and only exact (not related) targets
+    rows = recovery.loc[
+        (recovery["fold"].astype(str) == "ALL") & (recovery["target_kind"] == "exact")
+    ].copy()
+    require_all_drugs(rows["drug_id"], load_selected_drugs(results_dir)["DRUG_ID"],
+                      "Target-recovery results do not include every selected drug; "
+                      "missing:", RERUN_HINT)
+    rows["hit"] = pd.to_numeric(rows["hit"], errors="coerce")
+    rows["chance_hit_rate"] = pd.to_numeric(rows["chance_hit_rate"], errors="coerce")
+
+    # Average over ranking configurations (tail sizes, directions) WITHIN each drug first,
+    # then over drugs, so every drug counts equally.
+    per_drug = rows.groupby(["drug_id", "method", "k"], as_index=False).agg(
+        recovery=("hit", "mean"), chance=("chance_hit_rate", "mean")
+    )
+    summary = per_drug.groupby(["method", "k"], as_index=False).agg(
+        recovery=("recovery", "mean"), chance=("chance", "mean"), n_drugs=("recovery", "count")
+    )
+
+    fig, ax = plt.subplots(figsize=(7.5, 5))
+    styles = {"DirectMeasurement": ("Direct measurement", "#3569a8"),
+              "Ridge": ("Linear (Ridge)", "#d17a22")}
+    for method, (label, color) in styles.items():
+        data = summary.loc[summary["method"] == method].sort_values("k")
+        if data.empty:
+            continue
+        ax.plot(data["k"], data["recovery"], marker="o", color=color, label=f"{label} recovery")
+        ax.plot(data["k"], data["chance"], marker=".", linestyle="--", color=color,
+                alpha=0.8, label=f"{label} chance")
+
+    ax.set(
+        xlabel="Top-k genes",
+        ylabel="Fraction of drugs with target recovered",
+        title="Exact target recovery across selected drugs",
+        xticks=list(TOP_KS),
+        ylim=(0, 1),
+    )
+    ax.grid(axis="y", alpha=0.25)
+    ax.legend(frameon=False, ncol=2)
+    fig.tight_layout()
+    output_path = results_dir / "target_recovery.png"
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+    return output_path
+
+
+# ----------------------------------------------------------------------------
+# 3. Method-agreement figure
+# ----------------------------------------------------------------------------
+def setup_key(method, direction, tail_fraction):
+    """Identify one ranking setup. Ridge has no tail fraction (NaN -> None);
+    rounding avoids float mismatches like 0.15000000000000002 vs 0.15."""
+    fraction = None if pd.isna(tail_fraction) else round(float(tail_fraction), 2)
+    return method, direction, fraction
+
+
+def setup_label(setup):
+    method, direction, fraction = setup
+    sign = "+" if direction == "positive" else "-"
+    if method == "DirectMeasurement":
+        return f"Direct {sign} {fraction:.0%}"
+    return f"Ridge {sign}"
+
+
+def ordered_setups(agreement):
+    """All ranking setups in the file: Direct by tail size (+ before -), then Ridge."""
+    found = set()
+    for row in agreement.itertuples(index=False):
+        found.add(setup_key(row.method_a, row.direction_a, row.tail_fraction_a))
+        found.add(setup_key(row.method_b, row.direction_b, row.tail_fraction_b))
+    direct = sorted((s for s in found if s[0] == "DirectMeasurement"),
+                    key=lambda s: (s[2], s[1] != "positive"))
+    ridge = sorted((s for s in found if s[0] == "Ridge"), key=lambda s: s[1] != "positive")
+    return direct + ridge
+
+
+def make_method_agreement_figure(results_dir):
+    agreement = read_required(results_dir / "method_agreement.csv", dtype={"drug_id": str})
+    require_all_drugs(agreement["drug_id"], load_selected_drugs(results_dir)["DRUG_ID"],
+                      "Method-agreement results do not include every selected drug; "
+                      "missing:", RERUN_HINT)
+
+    setups = ordered_setups(agreement)
+    labels = [setup_label(s) for s in setups]
+    position = {setup: i for i, setup in enumerate(setups)}
+    pair_columns = ["method_a", "direction_a", "tail_fraction_a",
+                    "method_b", "direction_b", "tail_fraction_b"]
+
+    fig, axes = plt.subplots(1, len(TOP_KS), figsize=(20, 7), constrained_layout=True)
+    image = None
+    for ax, k in zip(axes, TOP_KS):
+        # Mean Jaccard for each pair of setups, averaged over drugs and folds
+        means = agreement.groupby(pair_columns, dropna=False)[f"jaccard_at_{k}"].mean().reset_index()
+
+        matrix = np.full((len(setups), len(setups)), np.nan)
+        for m_a, d_a, f_a, m_b, d_b, f_b, value in means.itertuples(index=False, name=None):
+            i = position[setup_key(m_a, d_a, f_a)]
+            j = position[setup_key(m_b, d_b, f_b)]
+            matrix[i, j] = matrix[j, i] = value      # symmetric
+        np.fill_diagonal(matrix, 1.0)                # a ranking fully overlaps itself
+
+        image = ax.imshow(matrix, vmin=0, vmax=1, cmap="viridis")
+        ax.set_title(f"Jaccard overlap at k={k}")
+        ax.set_xticks(range(len(labels)), labels, rotation=90, fontsize=6)
+        ax.set_yticks(range(len(labels)), labels, fontsize=6)
+        ax.tick_params(length=0)
+    fig.colorbar(image, ax=axes, label="Mean Jaccard overlap", shrink=0.8)
+    output_path = results_dir / "method_agreement.png"
+    fig.savefig(output_path, dpi=200)
+    plt.close(fig)
+    return output_path
+
+
+# ----------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="Build the per-drug prediction table and figures.")
+    parser.add_argument("--results-dir", type=Path, default=RESULTS)
+    args = parser.parse_args()
+
+    prediction_path, drug_count = make_prediction_table(args.results_dir)
+    recovery_path = make_target_recovery_figure(args.results_dir)
+    agreement_path = make_method_agreement_figure(args.results_dir)
+    print(f"Wrote {prediction_path} ({drug_count} selected drugs)")
+    print(f"Wrote {recovery_path}")
+    print(f"Wrote {agreement_path}")
+
+
+if __name__ == "__main__":
+    main()
