@@ -1,0 +1,13 @@
+method,direction,target_kind,k,hit_rate,chance,median_best_rank,n_drugs,frac_p_below_0.05
+DirectMeasurement,positive,exact,10,0.0556,0.0152,176.0,179,0.0615
+DirectMeasurement,positive,exact,25,0.1137,0.0401,176.0,179,0.1207
+DirectMeasurement,positive,exact,50,0.1939,0.0777,176.0,179,0.1855
+DirectMeasurement,positive,related,10,0.3313,0.1733,34.0,159,0.1975
+DirectMeasurement,positive,related,25,0.3883,0.2862,34.0,159,0.1245
+DirectMeasurement,positive,related,50,0.5467,0.3884,34.0,159,0.256
+Ridge,negative,exact,10,0.1508,0.0198,123.0,179,0.1788
+Ridge,negative,exact,25,0.1888,0.0463,123.0,179,0.2123
+Ridge,negative,exact,50,0.2469,0.0884,123.0,179,0.2458
+Ridge,negative,related,10,0.2101,0.1604,15.0,159,0.1321
+Ridge,negative,related,25,0.3686,0.3052,15.0,159,0.1572
+Ridge,negative,related,50,0.5296,0.4473,15.0,159,0.1635
