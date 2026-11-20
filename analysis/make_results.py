@@ -13,10 +13,13 @@ Reads  (from results/):
 Writes (to results/):
     prediction_table.csv   one row per selected drug: dummy / linear / deep metrics
                            (deep-model columns are empty placeholders for now)
-    target_recovery.png    fraction of drugs whose exact target is in the top k genes,
-                           for Direct and Ridge, against the chance level
-    method_agreement.png   heatmaps (one per k) of mean Jaccard overlap between
-                           every pair of ranking setups
+    target_recovery.png    mean hit rate of exact targets and related genes in the
+                           top k genes, for Direct (+) and Ridge (-), i.e. target
+                           higher in sensitive cells, against the permutation chance level
+    recovery_summary.csv   the numbers behind that figure, plus median best target
+                           rank and share of results with permutation p < 0.05
+    method_agreement.png   heatmaps of mean Jaccard overlap (one per k) and mean
+                           Spearman correlation between every pair of ranking setups
 
 Every step checks that ALL selected drugs are covered, so a pilot run
 (--max-drugs / --drug-id) can't silently produce a partial figure.
@@ -114,52 +117,77 @@ def make_prediction_table(results_dir):
 # ----------------------------------------------------------------------------
 # 2. Target-recovery figure
 # ----------------------------------------------------------------------------
+# Both methods test the same hypothesis: the target is more highly expressed in
+# sensitive cells. Direct scores are sensitive-minus-resistant expression, so that
+# is the "positive" end; Ridge coefficients predict LN_IC50 (lower = sensitive),
+# so that is the "negative" end. Opposite directions are a different hypothesis
+# and are not averaged in.
+EXPECTED_DIRECTION = {"DirectMeasurement": "positive", "Ridge": "negative"}
+TARGET_KINDS = {"exact": "Exact target", "related": "Related gene (HGNC group)"}
+
+
 def make_target_recovery_figure(results_dir):
     recovery = read_required(results_dir / "target_recovery.csv", dtype={"drug_id": str})
-    # Only the across-fold summary rows, and only exact (not related) targets
+    # Across-fold summary rows, in each method's expected direction, exact + related
     rows = recovery.loc[
-        (recovery["fold"].astype(str) == "ALL") & (recovery["target_kind"] == "exact")
+        (recovery["fold"].astype(str) == "ALL")
+        & (recovery["direction"] == recovery["method"].map(EXPECTED_DIRECTION))
     ].copy()
-    require_all_drugs(rows["drug_id"], load_selected_drugs(results_dir)["DRUG_ID"],
+    require_all_drugs(rows.loc[rows["target_kind"] == "exact", "drug_id"],
+                      load_selected_drugs(results_dir)["DRUG_ID"],
                       "Target-recovery results do not include every selected drug; "
                       "missing:", RERUN_HINT)
-    rows["hit"] = pd.to_numeric(rows["hit"], errors="coerce")
-    rows["chance_hit_rate"] = pd.to_numeric(rows["chance_hit_rate"], errors="coerce")
+    for column in ("hit", "chance_hit_rate", "best_target_rank", "permutation_p"):
+        rows[column] = pd.to_numeric(rows[column], errors="coerce")
 
-    # Average over ranking configurations (tail sizes, directions) WITHIN each drug first,
+    # Average over ranking configurations (Direct tail sizes) WITHIN each drug first,
     # then over drugs, so every drug counts equally.
-    per_drug = rows.groupby(["drug_id", "method", "k"], as_index=False).agg(
-        recovery=("hit", "mean"), chance=("chance_hit_rate", "mean")
+    groups = ["method", "target_kind", "k"]
+    per_drug = rows.groupby(["drug_id", *groups], as_index=False).agg(
+        recovery=("hit", "mean"), chance=("chance_hit_rate", "mean"),
+        best_rank=("best_target_rank", "median"),
     )
-    summary = per_drug.groupby(["method", "k"], as_index=False).agg(
-        recovery=("recovery", "mean"), chance=("chance", "mean"), n_drugs=("recovery", "count")
+    summary = per_drug.groupby(groups, as_index=False).agg(
+        hit_rate=("recovery", "mean"), chance=("chance", "mean"),
+        median_best_rank=("best_rank", "median"), n_drugs=("recovery", "count"),
     )
+    # Share of (drug, ranking setup) results whose permutation p-value is < 0.05
+    significant = (
+        rows.loc[rows["permutation_p"].notna()]
+        .assign(p_below_005=lambda d: d["permutation_p"] < 0.05)
+        .groupby(groups, as_index=False)["p_below_005"].mean()
+        .rename(columns={"p_below_005": "frac_p_below_0.05"})
+    )
+    summary = summary.merge(significant, on=groups, how="left")
+    summary.insert(1, "direction", summary["method"].map(EXPECTED_DIRECTION))
+    summary_path = results_dir / "recovery_summary.csv"
+    summary.round(4).to_csv(summary_path, index=False)
 
-    fig, ax = plt.subplots(figsize=(7.5, 5))
-    styles = {"DirectMeasurement": ("Direct measurement", "#3569a8"),
-              "Ridge": ("Linear (Ridge)", "#d17a22")}
-    for method, (label, color) in styles.items():
-        data = summary.loc[summary["method"] == method].sort_values("k")
-        if data.empty:
-            continue
-        ax.plot(data["k"], data["recovery"], marker="o", color=color, label=f"{label} recovery")
-        ax.plot(data["k"], data["chance"], marker=".", linestyle="--", color=color,
-                alpha=0.8, label=f"{label} chance")
-
-    ax.set(
-        xlabel="Top-k genes",
-        ylabel="Fraction of drugs with target recovered",
-        title="Exact target recovery across selected drugs",
-        xticks=list(TOP_KS),
-        ylim=(0, 1),
-    )
-    ax.grid(axis="y", alpha=0.25)
-    ax.legend(frameon=False, ncol=2)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
+    styles = {"DirectMeasurement": ("Direct measurement (+)", "#3569a8"),
+              "Ridge": ("Linear Ridge (−)", "#d17a22")}
+    for ax, (kind, kind_label) in zip(axes, TARGET_KINDS.items()):
+        for method, (label, color) in styles.items():
+            data = summary.loc[(summary["method"] == method)
+                               & (summary["target_kind"] == kind)].sort_values("k")
+            if data.empty:
+                continue
+            ax.plot(data["k"], data["hit_rate"], marker="o", color=color,
+                    label=f"{label} recovery")
+            ax.plot(data["k"], data["chance"], marker=".", linestyle="--", color=color,
+                    alpha=0.8, label=f"{label} chance")
+        n_drugs = int(summary.loc[summary["target_kind"] == kind, "n_drugs"].max())
+        ax.set(title=f"{kind_label} ({n_drugs} drugs)", xlabel="Top-k genes",
+               xticks=list(TOP_KS), ylim=(0, 1))
+        ax.grid(axis="y", alpha=0.25)
+    axes[0].set_ylabel("Mean hit rate (across folds and drugs)")
+    axes[0].legend(frameon=False, loc="upper left")
+    fig.suptitle("Target recovery: target more highly expressed in sensitive cells")
     fig.tight_layout()
     output_path = results_dir / "target_recovery.png"
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
-    return output_path
+    return output_path, summary_path
 
 
 # ----------------------------------------------------------------------------
@@ -204,25 +232,33 @@ def make_method_agreement_figure(results_dir):
     pair_columns = ["method_a", "direction_a", "tail_fraction_a",
                     "method_b", "direction_b", "tail_fraction_b"]
 
-    fig, axes = plt.subplots(1, len(TOP_KS), figsize=(20, 7), constrained_layout=True)
-    image = None
-    for ax, k in zip(axes, TOP_KS):
-        # Mean Jaccard for each pair of setups, averaged over drugs and folds
-        means = agreement.groupby(pair_columns, dropna=False)[f"jaccard_at_{k}"].mean().reset_index()
+    # Three Jaccard panels (0..1) plus one Spearman panel (-1..1) over all genes
+    metrics = [(f"jaccard_at_{k}", f"Jaccard overlap at k={k}") for k in TOP_KS]
+    metrics.append(("spearman", "Spearman correlation (all genes)"))
+    fig, axes = plt.subplots(1, len(metrics), figsize=(27, 7), constrained_layout=True)
+    images = []
+    for ax, (column, title) in zip(axes, metrics):
+        # Mean of the metric for each pair of setups, averaged over drugs and folds
+        means = agreement.groupby(pair_columns, dropna=False)[column].mean().reset_index()
 
         matrix = np.full((len(setups), len(setups)), np.nan)
         for m_a, d_a, f_a, m_b, d_b, f_b, value in means.itertuples(index=False, name=None):
             i = position[setup_key(m_a, d_a, f_a)]
             j = position[setup_key(m_b, d_b, f_b)]
             matrix[i, j] = matrix[j, i] = value      # symmetric
-        np.fill_diagonal(matrix, 1.0)                # a ranking fully overlaps itself
+        np.fill_diagonal(matrix, 1.0)                # a ranking fully agrees with itself
 
-        image = ax.imshow(matrix, vmin=0, vmax=1, cmap="viridis")
-        ax.set_title(f"Jaccard overlap at k={k}")
+        if column == "spearman":
+            image = ax.imshow(matrix, vmin=-1, vmax=1, cmap="RdBu_r")
+        else:
+            image = ax.imshow(matrix, vmin=0, vmax=1, cmap="viridis")
+        images.append(image)
+        ax.set_title(title)
         ax.set_xticks(range(len(labels)), labels, rotation=90, fontsize=6)
         ax.set_yticks(range(len(labels)), labels, fontsize=6)
         ax.tick_params(length=0)
-    fig.colorbar(image, ax=axes, label="Mean Jaccard overlap", shrink=0.8)
+    fig.colorbar(images[0], ax=axes[:-1], label="Mean Jaccard overlap", shrink=0.8)
+    fig.colorbar(images[-1], ax=axes[-1], label="Mean Spearman correlation", shrink=0.8)
     output_path = results_dir / "method_agreement.png"
     fig.savefig(output_path, dpi=200)
     plt.close(fig)
@@ -236,10 +272,11 @@ def main():
     args = parser.parse_args()
 
     prediction_path, drug_count = make_prediction_table(args.results_dir)
-    recovery_path = make_target_recovery_figure(args.results_dir)
-    agreement_path = make_method_agreement_figure(args.results_dir)
     print(f"Wrote {prediction_path} ({drug_count} selected drugs)")
+    recovery_path, summary_path = make_target_recovery_figure(args.results_dir)
+    agreement_path = make_method_agreement_figure(args.results_dir)
     print(f"Wrote {recovery_path}")
+    print(f"Wrote {summary_path}")
     print(f"Wrote {agreement_path}")
 
 
