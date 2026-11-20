@@ -43,14 +43,27 @@ if [[ -n "${VENV:-}" ]]; then
     fi
     source "$VENV/bin/activate"
 else
-    module load mamba/latest
-    # conda's activate scripts reference unset variables, so relax `set -u` briefly
+    # Module scripts can reference unset variables, so relax `set -u` here
     set +u
-    source activate "$CONDA_ENV" || {
-        echo "ERROR: could not activate conda env '$CONDA_ENV'; check 'conda env list'" >&2
-        exit 1
-    }
+    module load mamba/latest
     set -u
+    # Resolve a name to a path if needed, then put the env's bin/ first on PATH.
+    # (`source activate` is skipped: when submitted from a shell where the env
+    # was already active, it no-ops and leaves mamba's base Python first.)
+    ENV_PREFIX="$CONDA_ENV"
+    if [[ ! -d "$ENV_PREFIX" ]]; then
+        ENV_PREFIX="$(conda env list | awk -v n="$CONDA_ENV" '$1 == n {print $NF}')"
+    fi
+    if [[ -z "$ENV_PREFIX" || ! -x "$ENV_PREFIX/bin/python" ]]; then
+        echo "ERROR: no Python found in conda env '$CONDA_ENV'" >&2
+        exit 1
+    fi
+    export CONDA_PREFIX="$ENV_PREFIX"
+    export PATH="$ENV_PREFIX/bin:$PATH"
+    if [[ "$(command -v python)" != "$ENV_PREFIX/bin/python" ]]; then
+        echo "ERROR: python resolves to $(command -v python), not $ENV_PREFIX/bin/python" >&2
+        exit 1
+    fi
 fi
 
 # --- Threads -----------------------------------------------------------------
