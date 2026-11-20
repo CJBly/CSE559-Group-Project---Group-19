@@ -4,3 +4,7 @@ __pycache__/
 
 # Generated analysis outputs
 /analysis/results/
+
+# Slurm logs and virtual environments
+logs/
+559_proj/
