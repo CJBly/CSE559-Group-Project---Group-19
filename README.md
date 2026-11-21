@@ -1,5 +1,12 @@
 # CSE559-Group-Project---Group-19
 
+## Documentation
+
+- [Analysis guide](analysis/README.md): pipeline instructions, methods, permutation
+  testing, and output definitions.
+- [Midterm results](sol_results/README.md): the committed ASU Sol snapshot,
+  headline findings, figures, tables, and notes for interpreting the results.
+
 ## Download the dataset
 
 The expression dataset is stored with Git Large File Storage (Git LFS). Install Git LFS before cloning, then run:
