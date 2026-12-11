@@ -7,6 +7,7 @@ Usage (from the repository root):
 RESULTS_DIR must contain dummy_metrics.csv, linear_metrics.csv and
 drug_candidates.csv (written by dummy_regressor.py, linear_regressor.py and
 prepare_data.py). PNGs are written to OUTPUT_DIR (default: this folder).
+If deep_metrics.csv is there too, it also draws a CNN vs Ridge R² chart.
 """
 from __future__ import annotations
 
@@ -169,6 +170,31 @@ def chart_r2_vs_cells(df, out):
     plt.close(fig)
 
 
+def chart_cnn_vs_ridge(df, out):
+    fig, ax = plt.subplots(figsize=(7, 6.6))
+    lo = min(df["r2_ridge"].min(), df["r2_cnn"].min()) - 0.03
+    hi = max(df["r2_ridge"].max(), df["r2_cnn"].max()) + 0.03
+    ax.plot([lo, hi], [lo, hi], color=REFERENCE, linestyle="--", linewidth=1.5)
+    ax.text(hi - 0.01, hi - 0.01, "Equal R²", rotation=45, ha="right", va="bottom",
+            color=TEXT_2, fontsize=10, rotation_mode="anchor")
+    ax.scatter(df["r2_ridge"], df["r2_cnn"], s=34, color=SERIES, alpha=0.85,
+               edgecolors=SURFACE, linewidths=1)
+    wins = int((df["r2_cnn"] > df["r2_ridge"]).sum())
+    ax.text(0.97, 0.05, f"CNN higher R² on {wins}/{len(df)} drugs\n"
+            f"Mean R²: CNN {df['r2_cnn'].mean():.2f}, Ridge {df['r2_ridge'].mean():.2f}",
+            transform=ax.transAxes, ha="right", va="bottom", color=TEXT, fontsize=10.5)
+    ax.set_xlim(lo, hi)
+    ax.set_ylim(lo, hi)
+    ax.set_aspect("equal")
+    ax.set_xlabel("Ridge held-out R²")
+    ax.set_ylabel("CNN held-out R²")
+    ax.set_title("1D CNN vs Ridge, per drug", pad=26)
+    subtitle(ax, "One dot per drug; above the line = CNN explains more variance")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
@@ -182,6 +208,15 @@ def main():
         "3_r2_vs_spearman.png": chart_r2_vs_spearman,
         "4_r2_vs_cell_lines.png": chart_r2_vs_cells,
     }
+    deep_path = results_dir / "deep_metrics.csv"
+    if deep_path.exists():
+        deep = pd.read_csv(deep_path, dtype={"drug_id": str})[["drug_id", "r2", "rmse", "spearman"]]
+        df = df.merge(deep.rename(columns={"r2": "r2_cnn", "rmse": "rmse_cnn", "spearman": "spearman_cnn"}),
+                      on="drug_id", how="left")
+        if df["r2_cnn"].notna().all():
+            charts["5_cnn_vs_ridge_r2.png"] = chart_cnn_vs_ridge
+        else:
+            print("deep_metrics.csv does not cover every drug; skipping the CNN chart")
     for name, make in charts.items():
         make(df, out_dir / name)
         print(f"Wrote {out_dir / name}")
