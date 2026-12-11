@@ -19,6 +19,9 @@ For each drug, using 5-fold cross-validation (training portions only):
      a target lands in the top k by luck (chance_hit_rate, permutation_p).
   6. Combine folds into one "ALL" row per drug / method / direction / k.
 
+Pass --shap-scores to also rank genes by the CNN's SHAP scores. SHAP has no
+permutation test, so its chance rate is the exact hypergeometric one.
+
 Inputs  (made by prepare_data.py, linear_regressor.py and the HGNC download):
     results/prepared_data.npz, hgnc_complete_set.json,
     results/fold_hyperparameters.csv (optional: reuses ridge alphas)
@@ -115,7 +118,7 @@ def best_target_rank(order, target_idx):
     return min(rank_of[g] for g in target_idx)
 
 
-def ranking_setups(n_train):
+def ranking_setups(n_train, include_shap=False):
     """Every (method, direction, tail_fraction, tail_size) combination to try."""
     setups = []
     for frac in TAIL_FRACTIONS:
@@ -124,14 +127,23 @@ def ranking_setups(n_train):
             setups.append(("DirectMeasurement", direction, float(frac), tail_size))
     for direction in ("positive", "negative"):
         setups.append(("Ridge", direction, None, None))
+    if include_shap:
+        for direction in ("positive", "negative"):
+            setups.append(("SHAP", direction, None, None))
     return setups
 
 
-def build_rankings(X, y, setups, ridge_coef):
-    """Score + rank genes for every setup. Ridge coefficients are computed once."""
+def build_rankings(X, y, setups, ridge_coef, shap_scores=None):
+    """Score + rank genes for every setup. Ridge coefficients are computed once;
+    SHAP scores are precomputed by deep_regressor.py."""
     rankings = []
     for method, direction, frac, tail_size in setups:
-        scores = ridge_coef if method == "Ridge" else direct_scores(X, y, tail_size)
+        if method == "Ridge":
+            scores = ridge_coef
+        elif method == "SHAP":
+            scores = shap_scores
+        else:
+            scores = direct_scores(X, y, tail_size)
         rankings.append({
             "setup": (method, direction, frac, tail_size),
             "scores": scores,
@@ -251,8 +263,9 @@ def analyze_drug(drug, genes, hgnc_sha, seed, n_perm, alpha_cache=None):
             alpha = tune_alpha(X_tr, y_tr, seed + fold)
         _, ridge_coef = fit_ridge(X_tr, y_tr, alpha)
 
-        setups = ranking_setups(len(train_idx))
-        rankings = build_rankings(X_tr, y_tr, setups, ridge_coef)
+        setups = ranking_setups(len(train_idx), include_shap="shap" in drug)
+        shap_fold = drug["shap"][fold - 1] if "shap" in drug else None
+        rankings = build_rankings(X_tr, y_tr, setups, ridge_coef, shap_fold)
 
         for r in rankings:
             method, direction, frac, tail_size = r["setup"]
@@ -284,7 +297,10 @@ def analyze_drug(drug, genes, hgnc_sha, seed, n_perm, alpha_cache=None):
             agreement_rows.append({**base, "fold": fold, **row})
 
         if n_perm > 0:
-            null = permutation_null(X_tr, y_tr, setups, target_sets, alpha, n_perm, rng)
+            # Leave SHAP out of the shuffles (each one would mean retraining the CNN).
+            # It gets the exact chance rate below instead
+            null_setups = [s for s in setups if s[0] != "SHAP"]
+            null = permutation_null(X_tr, y_tr, null_setups, target_sets, alpha, n_perm, rng)
             for key, values in null.items():
                 null_by_key[key].append(values)
 
@@ -327,9 +343,13 @@ def load_alpha_cache(path, seed):
     return {(str(r.drug_id), int(r.fold)): float(r.ridge_alpha) for r in table.itertuples()}
 
 
-def load_real_data(data_path, hgnc_path, drug_ids=None, max_drugs=None):
+def load_real_data(data_path, hgnc_path, drug_ids=None, max_drugs=None, shap_path=None):
     """Returns (genes, drug_iterator, n_drugs, hgnc_sha256)."""
     data = load_prepared(data_path)
+    shap_scores = None
+    if shap_path:
+        with np.load(shap_path, allow_pickle=False) as archive:
+            shap_scores = {key: archive[key] for key in archive.files}
     group_genes, group_names, symbol_groups = load_hgnc_gene_groups(hgnc_path)
     hgnc_sha = sha256(Path(hgnc_path).read_bytes()).hexdigest()
 
@@ -342,12 +362,23 @@ def load_real_data(data_path, hgnc_path, drug_ids=None, max_drugs=None):
             raise SystemExit(f"Drug IDs not present in prepared data: {sorted(missing)}")
     if max_drugs:
         selected = selected[:max_drugs]
+    if shap_scores is not None:
+        missing = {str(data["drug_ids"][i]) for i in selected} - set(shap_scores)
+        if missing:
+            raise SystemExit(f"SHAP scores missing for drug IDs: {sorted(missing)}")
 
     def drugs():
         for i in selected:
             mask = data["drug_index"] == i
             raw_targets = targets_for(data, i)
+            extra = {}
+            if shap_scores is not None:
+                extra["shap"] = shap_scores[str(data["drug_ids"][i])]
+                if extra["shap"].shape != (N_FOLDS, len(data["genes"])):
+                    raise SystemExit(f"SHAP scores for drug {data['drug_ids'][i]} have shape "
+                                     f"{extra['shap'].shape}, expected {(N_FOLDS, len(data['genes']))}")
             yield {
+                **extra,
                 "index": i,
                 "drug_id": str(data["drug_ids"][i]),
                 "drug_name": data["drug_names"][i],
@@ -415,6 +446,7 @@ def main():
     parser.add_argument("--drug-id", action="append", help="Limit to one or more drug IDs.")
     parser.add_argument("--max-drugs", type=int, help="Limit to the first N drugs (pilot run).")
     parser.add_argument("--demo", action="store_true", help="Use synthetic data.")
+    parser.add_argument("--shap-scores", help="shap_scores.npz from deep_regressor.py; adds SHAP rankings.")
     args = parser.parse_args()
     if args.permutations < 0:
         parser.error("--permutations cannot be negative")
@@ -424,7 +456,7 @@ def main():
         alpha_cache = {}
     else:
         genes, drugs, n_drugs, hgnc_sha = load_real_data(
-            args.data, args.hgnc_file, args.drug_id, args.max_drugs
+            args.data, args.hgnc_file, args.drug_id, args.max_drugs, args.shap_scores
         )
         alpha_cache = load_alpha_cache(args.fold_hyperparameters, args.seed)
 
