@@ -37,7 +37,6 @@ PERMUTATIONS="${PERMUTATIONS:-1000}"
 LIMIT="${LIMIT:-0}"
 cd "$SLURM_SUBMIT_DIR"
 
-# --- Python environment (same as run_regressors.sbatch) ----------------------
 # Default: /scratch/$USER/envs/559_project (override with CONDA_ENV=name-or-path)
 CONDA_ENV="${CONDA_ENV:-/scratch/$USER/envs/559_project}"
 if [[ -z "${VENV:-}" ]]; then
@@ -72,13 +71,11 @@ else
     fi
 fi
 
-# --- Threads: ONE per worker; parallelism comes from running drugs at once ---
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 WORKERS="$SLURM_CPUS_PER_TASK"
 
-# --- Paths -------------------------------------------------------------------
 RESULTS="analysis/results"
 if [[ "$LIMIT" -gt 0 ]]; then
     OUT="analysis/results_pilot"      # never mix a pilot into the real results
@@ -88,7 +85,6 @@ fi
 SHARDS="$OUT/rankings_shards_${SLURM_JOB_ID}"
 mkdir -p "$SHARDS"
 
-# --- Pre-flight checks -------------------------------------------------------
 for f in analysis/common.py analysis/analyze_rankings.py analysis/make_results.py \
          analysis/linear_regressor.py hgnc_complete_set.json \
          "$RESULTS/prepared_data.npz" "$RESULTS/drug_candidates.csv" \
@@ -121,6 +117,15 @@ if [[ "$LIMIT" -gt 0 ]]; then
 fi
 N_DRUGS=$(wc -l < "$DRUG_LIST" | tr -d ' ')
 
+# Include the SHAP rankings if run_deep.sbatch has been run
+SHAP_FILE="$RESULTS/shap_scores.npz"
+if [[ -f "$SHAP_FILE" ]]; then
+    echo "Including SHAP rankings from $SHAP_FILE"
+else
+    echo "No $SHAP_FILE: ranking Direct + Ridge only (run run_deep.sbatch first to add SHAP)"
+    SHAP_FILE=""
+fi
+
 echo "Job $SLURM_JOB_ID on $(hostname) | $WORKERS parallel workers x 1 thread"
 echo "Seed $SEED | $PERMUTATIONS permutations | $N_DRUGS drugs -> $OUT"
 echo "Python: $(command -v python) ($(python --version 2>&1))"
@@ -132,8 +137,10 @@ echo
 run_one() {
     local drug="$1"
     local dir="$SHARDS/$drug"
+    local shap_args=()
+    [[ -n "$SHAP_FILE" ]] && shap_args=(--shap-scores "$SHAP_FILE")
     mkdir -p "$dir"
-    if python analysis/analyze_rankings.py \
+    if python analysis/analyze_rankings.py ${shap_args[@]+"${shap_args[@]}"} \
         --seed "$SEED" --permutations "$PERMUTATIONS" --drug-id "$drug" \
         --data "$RESULTS/prepared_data.npz" \
         --fold-hyperparameters "$RESULTS/fold_hyperparameters.csv" \
@@ -146,7 +153,7 @@ run_one() {
     fi
 }
 export -f run_one
-export SHARDS SEED PERMUTATIONS RESULTS
+export SHARDS SEED PERMUTATIONS RESULTS SHAP_FILE
 
 START=$(date +%s)
 echo "== analyze_rankings.py ($(date '+%F %T'))"
