@@ -7,17 +7,19 @@ Reads  (from results/):
     drug_candidates.csv            the selected drugs          (prepare_data.py)
     dummy_metrics.csv              mean-baseline metrics       (dummy_regressor.py)
     linear_metrics.csv             Ridge metrics               (linear_regressor.py)
+    deep_metrics.csv               CNN metrics, optional       (deep_regressor.py)
     target_recovery.csv            gene-ranking hits           (analyze_rankings.py)
     method_agreement.csv           ranking overlaps            (analyze_rankings.py)
 
 Writes (to results/):
     prediction_table.csv   one row per selected drug: dummy / linear / deep metrics
-                           (deep-model columns are empty placeholders for now)
+                           (deep columns stay blank if deep_metrics.csv is absent)
     target_recovery.png    mean hit rate of exact targets and related genes in the
-                           top k genes, for Direct (+) and Ridge (-), i.e. target
-                           higher in sensitive cells, against the permutation chance level
-    recovery_summary.csv   the numbers behind that figure, plus median best target
-                           rank and share of results with permutation p < 0.05
+                           top k genes, for Direct (+), Ridge (-) and SHAP (-) if present,
+                           i.e. target higher in sensitive cells, against chance
+    recovery_summary.csv   the numbers behind that figure, plus the median best target
+                           rank (best fold, and typical fold), the chance method
+                           (permutation or exact) and share of results with p < 0.05
     method_agreement.png   heatmaps of mean Jaccard overlap (one per k) and mean
                            Spearman correlation between every pair of ranking setups
 
@@ -41,8 +43,9 @@ import pandas as pd
 from common import RESULTS, TOP_KS
 
 METRIC_FIELDS = ("n", "rmse", "r2", "spearman")
-# The scripts name their methods differently; map them to two short names.
-METHOD_NAMES = {"dummymean": "dummy", "dummy": "dummy", "ridge": "linear", "linear": "linear"}
+# The scripts name their methods differently; map them to short names.
+METHOD_NAMES = {"dummymean": "dummy", "dummy": "dummy", "ridge": "linear", "linear": "linear",
+                "cnn": "deep", "deep": "deep"}
 
 
 def read_required(path, **kwargs):
@@ -70,11 +73,15 @@ RERUN_HINT = ". Rerun analyze_rankings.py without --max-drugs or --drug-id."
 # 1. Prediction table
 # ----------------------------------------------------------------------------
 def load_prediction_metrics(results_dir):
-    """Dummy + linear aggregate metrics in one table, with a clean 'prediction_method'."""
+    """Dummy, linear and (if available) deep metrics in one table, with a clean 'prediction_method'."""
     dummy_path = results_dir / "dummy_metrics.csv"
     linear_path = results_dir / "linear_metrics.csv"
+    deep_path = results_dir / "deep_metrics.csv"
     if dummy_path.exists() and linear_path.exists():
-        metrics = pd.concat([pd.read_csv(dummy_path), pd.read_csv(linear_path)], ignore_index=True)
+        parts = [pd.read_csv(dummy_path), pd.read_csv(linear_path)]
+        if deep_path.exists():
+            parts.append(pd.read_csv(deep_path))
+        metrics = pd.concat(parts, ignore_index=True)
     else:  # older runs wrote a single combined file
         metrics = read_required(results_dir / "metrics.csv")
 
@@ -91,23 +98,29 @@ def make_prediction_table(results_dir):
         raise ValueError("Prediction metrics must have one aggregate row per drug and method.")
     selected_ids = set(candidates["DRUG_ID"])
     require_all_drugs(metrics["drug_id"], selected_ids, "Prediction metrics are")
-    for method in ("dummy", "linear"):
+    # Deep results are optional, but if they exist they have to cover every drug
+    methods = ["dummy", "linear"]
+    if (metrics["prediction_method"] == "deep").any():
+        methods.append("deep")
+    for method in methods:
         has_method = metrics.loc[metrics["prediction_method"] == method, "drug_id"]
-        require_all_drugs(has_method, selected_ids, f"{method} metrics are")
+        require_all_drugs(has_method, selected_ids, f"{method} metrics are",
+                          ". Rerun run_deep.sbatch without LIMIT." if method == "deep" else "")
 
     # Start with the drug info, then attach each method's metrics as extra columns
     table = candidates.rename(columns={
         "DRUG_ID": "drug_id", "DRUG_NAME": "drug_name", "PUTATIVE_TARGET": "putative_target",
     })[["drug_id", "drug_name", "putative_target", "matched_cell_lines", "mapped_targets"]].copy()
-    for method in ("dummy", "linear"):
+    for method in methods:
         this_method = metrics.loc[metrics["prediction_method"] == method]
         fields = this_method.set_index("drug_id")[list(METRIC_FIELDS)]
         fields = fields.rename(columns={f: f"{method}_{f}" for f in METRIC_FIELDS})
         table = table.merge(fields, how="left", left_on="drug_id", right_index=True)
 
-    # Placeholder so the table already has a stable shape when a deep model is added
-    for field in METRIC_FIELDS:
-        table[f"deep_{field}"] = np.nan
+    # Leave the deep columns blank if the CNN hasn't been run
+    if "deep" not in methods:
+        for field in METRIC_FIELDS:
+            table[f"deep_{field}"] = np.nan
 
     output_path = results_dir / "prediction_table.csv"
     table.to_csv(output_path, index=False)
@@ -121,18 +134,21 @@ def make_prediction_table(results_dir):
 # sensitive cells. Direct scores are sensitive-minus-resistant expression, so that
 # is the "positive" end; Ridge coefficients predict LN_IC50 (lower = sensitive),
 # so that is the "negative" end. Opposite directions are a different hypothesis
-# and are not averaged in.
-EXPECTED_DIRECTION = {"DirectMeasurement": "positive", "Ridge": "negative"}
+# and are not averaged in. SHAP scores use the same sign as Ridge.
+EXPECTED_DIRECTION = {"DirectMeasurement": "positive", "Ridge": "negative", "SHAP": "negative"}
+METHOD_STYLES = {"DirectMeasurement": ("Direct measurement (+)", "#3569a8"),
+                 "Ridge": ("Linear Ridge (−)", "#d17a22"),
+                 "SHAP": ("CNN SHAP (−)", "#3a9a5b")}
 TARGET_KINDS = {"exact": "Exact target", "related": "Related gene (HGNC group)"}
 
 
 def make_target_recovery_figure(results_dir):
-    recovery = read_required(results_dir / "target_recovery.csv", dtype={"drug_id": str})
+    recovery = read_required(results_dir / "target_recovery.csv", dtype={"drug_id": str},
+                             low_memory=False)
+    expected = recovery["direction"] == recovery["method"].map(EXPECTED_DIRECTION)
+    is_all = recovery["fold"].astype(str) == "ALL"
     # Across-fold summary rows, in each method's expected direction, exact + related
-    rows = recovery.loc[
-        (recovery["fold"].astype(str) == "ALL")
-        & (recovery["direction"] == recovery["method"].map(EXPECTED_DIRECTION))
-    ].copy()
+    rows = recovery.loc[is_all & expected].copy()
     require_all_drugs(rows.loc[rows["target_kind"] == "exact", "drug_id"],
                       load_selected_drugs(results_dir)["DRUG_ID"],
                       "Target-recovery results do not include every selected drug; "
@@ -149,8 +165,17 @@ def make_target_recovery_figure(results_dir):
     )
     summary = per_drug.groupby(groups, as_index=False).agg(
         hit_rate=("recovery", "mean"), chance=("chance", "mean"),
-        median_best_rank=("best_rank", "median"), n_drugs=("recovery", "count"),
+        median_best_rank_best_fold=("best_rank", "median"), n_drugs=("recovery", "count"),
     )
+    # best_target_rank on the ALL rows is the best of the 5 folds, which is optimistic,
+    # so also report the median over folds
+    fold_rows = recovery.loc[~is_all & expected, ["drug_id", *groups, "best_target_rank"]].copy()
+    fold_rows["best_target_rank"] = pd.to_numeric(fold_rows["best_target_rank"], errors="coerce")
+    typical = (
+        fold_rows.groupby(["drug_id", *groups])["best_target_rank"].median()
+        .groupby(groups).median().rename("median_best_rank_typical_fold").reset_index()
+    )
+    summary = summary.merge(typical, on=groups, how="left")
     # Share of (drug, ranking setup) results whose permutation p-value is < 0.05
     significant = (
         rows.loc[rows["permutation_p"].notna()]
@@ -160,14 +185,16 @@ def make_target_recovery_figure(results_dir):
     )
     summary = summary.merge(significant, on=groups, how="left")
     summary.insert(1, "direction", summary["method"].map(EXPECTED_DIRECTION))
+    # Note whether each method's chance rate came from permutations or the exact formula
+    permuted = rows.groupby("method")["permutation_p"].apply(lambda p: p.notna().any())
+    summary["chance_method"] = summary["method"].map(
+        lambda m: "permutation" if permuted.get(m, False) else "exact")
     summary_path = results_dir / "recovery_summary.csv"
     summary.round(4).to_csv(summary_path, index=False)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5), sharey=True)
-    styles = {"DirectMeasurement": ("Direct measurement (+)", "#3569a8"),
-              "Ridge": ("Linear Ridge (−)", "#d17a22")}
     for ax, (kind, kind_label) in zip(axes, TARGET_KINDS.items()):
-        for method, (label, color) in styles.items():
+        for method, (label, color) in METHOD_STYLES.items():
             data = summary.loc[(summary["method"] == method)
                                & (summary["target_kind"] == kind)].sort_values("k")
             if data.empty:
@@ -205,19 +232,20 @@ def setup_label(setup):
     sign = "+" if direction == "positive" else "-"
     if method == "DirectMeasurement":
         return f"Direct {sign} {fraction:.0%}"
-    return f"Ridge {sign}"
+    return f"{method} {sign}"
 
 
 def ordered_setups(agreement):
-    """All ranking setups in the file: Direct by tail size (+ before -), then Ridge."""
+    """All ranking setups in the file: Direct by tail size (+ before -), then Ridge, then SHAP."""
     found = set()
     for row in agreement.itertuples(index=False):
         found.add(setup_key(row.method_a, row.direction_a, row.tail_fraction_a))
         found.add(setup_key(row.method_b, row.direction_b, row.tail_fraction_b))
     direct = sorted((s for s in found if s[0] == "DirectMeasurement"),
                     key=lambda s: (s[2], s[1] != "positive"))
-    ridge = sorted((s for s in found if s[0] == "Ridge"), key=lambda s: s[1] != "positive")
-    return direct + ridge
+    others = [sorted((s for s in found if s[0] == method), key=lambda s: s[1] != "positive")
+              for method in ("Ridge", "SHAP")]
+    return direct + others[0] + others[1]
 
 
 def make_method_agreement_figure(results_dir):
